@@ -448,6 +448,9 @@ async fn run_single_stream_download(
             file.write_all(&bytes).await.map_err_string()?;
             on_bytes(bytes.len() as u64);
         }
+        // tokio::fs::File は書き込みをバックグラウンドで行うため、flush せずに drop すると
+        // 末尾のデータが失われる。完了扱いにする前に必ず書き切る。
+        file.flush().await.map_err_string()?;
         Ok(total_bytes)
     }
     .await;
