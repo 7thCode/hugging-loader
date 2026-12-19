@@ -6,3 +6,4 @@ out
 *.log*
 .claude/*
 !.claude/settings.json
+!.claude/skills/
