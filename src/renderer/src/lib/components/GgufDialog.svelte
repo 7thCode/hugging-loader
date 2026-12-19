@@ -1,11 +1,15 @@
 <script lang="ts">
   import { ggufDialog, closeGgufDialog } from '../state/ggufDialog.svelte'
-  import { formatBytes } from '../format'
-  import type { GgufMetadataEntry, GgufScalar } from '../../../../shared/ipc-types'
-
-  // Rendering thousands of rows at once makes the dialog sluggish; the filter box finds the rest.
-  const MAX_ROWS = 500
-  const LONG_STRING_LENGTH = 120
+  import {
+    MAX_ROWS,
+    buildStats,
+    buildSummary,
+    filterMetadata,
+    filterTensors,
+    formatArrayPreview,
+    formatScalar,
+    isLongText
+  } from '../ggufView'
 
   let dialogEl: HTMLDialogElement | undefined = $state()
   let tab = $state<'metadata' | 'tensors'>('metadata')
@@ -33,94 +37,12 @@
     if (event.target === dialogEl) closeGgufDialog()
   }
 
-  function findEntry(key: string): GgufMetadataEntry | undefined {
-    return header?.metadata.find((entry) => entry.key === key)
-  }
-
-  function scalarText(key: string): string | null {
-    const value = findEntry(key)?.value
-    return value === undefined || value === null ? null : formatScalar(value, findEntry(key)?.type)
-  }
-
-  function formatScalar(value: GgufScalar, type?: string): string {
-    if (typeof value === 'number') {
-      // float32 values arrive widened to double (0.00001 -> 0.000009999999747...); show the float32 form.
-      if (type === 'float32') return String(parseFloat(value.toPrecision(7)))
-      return value.toLocaleString('ja-JP')
-    }
-    return String(value)
-  }
-
-  function formatPreviewItem(item: GgufScalar): string {
-    return typeof item === 'string' ? JSON.stringify(item) : String(item)
-  }
-
-  const summary = $derived.by(() => {
-    if (!header) return []
-    const arch = findEntry('general.architecture')?.value
-    const prefix = typeof arch === 'string' ? arch : null
-    const vocab = findEntry('tokenizer.ggml.tokens')?.array?.length
-    const heads = prefix ? scalarText(`${prefix}.attention.head_count`) : null
-    const kvHeads = prefix ? scalarText(`${prefix}.attention.head_count_kv`) : null
-    const items: { label: string; value: string | null }[] = [
-      { label: 'アーキテクチャ', value: scalarText('general.architecture') },
-      { label: 'モデル名', value: scalarText('general.name') },
-      {
-        label: '量子化 (file_type)',
-        value: header.fileTypeName ?? scalarText('general.file_type')
-      },
-      { label: 'コンテキスト長', value: prefix ? scalarText(`${prefix}.context_length`) : null },
-      { label: '埋め込み次元', value: prefix ? scalarText(`${prefix}.embedding_length`) : null },
-      { label: 'レイヤー数', value: prefix ? scalarText(`${prefix}.block_count`) : null },
-      {
-        label: 'アテンションヘッド数',
-        value: heads && kvHeads ? `${heads}（KV: ${kvHeads}）` : heads
-      },
-      { label: '語彙数', value: vocab !== undefined ? vocab.toLocaleString('ja-JP') : null },
-      { label: 'トークナイザー', value: scalarText('tokenizer.ggml.model') }
-    ]
-    return items.filter((item) => item.value)
-  })
-
-  const stats = $derived(
-    header
-      ? [
-          { label: 'GGUFバージョン', value: String(header.version) },
-          { label: 'テンソル数', value: header.tensorCount.toLocaleString('ja-JP') },
-          { label: 'メタデータ数', value: header.metadataCount.toLocaleString('ja-JP') },
-          { label: 'ファイルサイズ', value: formatBytes(header.fileSize) },
-          { label: 'ヘッダーサイズ', value: formatBytes(header.headerSize) },
-          {
-            label: `データ開始位置（アライメント ${header.alignment}）`,
-            value: `${header.dataOffset.toLocaleString('ja-JP')} B`
-          }
-        ]
-      : []
-  )
+  const stats = $derived(header ? buildStats(header) : [])
+  const summary = $derived(header ? buildSummary(header) : [])
 
   const needle = $derived(query.trim().toLowerCase())
-
-  const filteredMetadata = $derived(
-    (header?.metadata ?? []).filter((entry) => {
-      if (!needle) return true
-      if (entry.key.toLowerCase().includes(needle)) return true
-      if (entry.type.toLowerCase().includes(needle)) return true
-      if (entry.value !== null && String(entry.value).toLowerCase().includes(needle)) return true
-      return (
-        entry.array?.preview.some((item) => String(item).toLowerCase().includes(needle)) ?? false
-      )
-    })
-  )
-
-  const filteredTensors = $derived(
-    (header?.tensors ?? []).filter(
-      (tensor) =>
-        !needle ||
-        tensor.name.toLowerCase().includes(needle) ||
-        tensor.type.toLowerCase().includes(needle)
-    )
-  )
-
+  const filteredMetadata = $derived(filterMetadata(header?.metadata ?? [], needle))
+  const filteredTensors = $derived(filterTensors(header?.tensors ?? [], needle))
   const activeCount = $derived(
     tab === 'metadata' ? filteredMetadata.length : filteredTensors.length
   )
@@ -207,13 +129,8 @@
                   <td>
                     {#if entry.array}
                       <div class="muted">{entry.array.length.toLocaleString('ja-JP')} 要素</div>
-                      <div class="mono preview">
-                        [{entry.array.preview.map(formatPreviewItem).join(', ')}{entry.array
-                          .length > entry.array.preview.length
-                          ? ', …'
-                          : ''}]
-                      </div>
-                    {:else if typeof entry.value === 'string' && (entry.value.length > LONG_STRING_LENGTH || entry.value.includes('\n'))}
+                      <div class="mono preview">{formatArrayPreview(entry.array)}</div>
+                    {:else if isLongText(entry.value)}
                       <pre class="long">{entry.value}</pre>
                     {:else if entry.value !== null}
                       <span class="mono">{formatScalar(entry.value, entry.type)}</span>
