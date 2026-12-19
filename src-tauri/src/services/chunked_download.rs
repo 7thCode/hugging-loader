@@ -950,4 +950,69 @@ mod tests {
             "the delayed response must never have been written after cancellation"
         );
     }
+
+    /// Range ヘッダの範囲をそのまま切り出して返す(複数チャンクの並行取得を再現する)。
+    struct RangeResponder(Arc<Vec<u8>>);
+
+    impl wiremock::Respond for RangeResponder {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let range = request.headers.get("range").unwrap().to_str().unwrap();
+            let (start, end) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            ResponseTemplate::new(206)
+                .insert_header(
+                    "Content-Range",
+                    format!("bytes {start}-{end}/{}", self.0.len()),
+                )
+                .set_body_bytes(self.0[start..=end].to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_download_assembles_every_chunk_at_the_right_offset() {
+        // 20 MiB は MIN_CHUNK_SIZE_BYTES(8 MiB) の 2.5 倍 → 3 チャンクに分割される。
+        let content: Arc<Vec<u8>> =
+            Arc::new((0..20 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect());
+        assert_eq!(plan_chunks(content.len() as u64).len(), 3);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/model.bin"))
+            .respond_with(RangeResponder(Arc::clone(&content)))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("model.bin.part");
+        let sidecar_path = dir.path().join("model.bin.part.json");
+        let url = format!("{}/model.bin", server.uri());
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let on_bytes: ByteCallback = {
+            let received = Arc::clone(&received);
+            Arc::new(move |n| {
+                received.fetch_add(n, Ordering::SeqCst);
+            })
+        };
+
+        let total = download_file_resumable(
+            &reqwest::Client::new(),
+            &url,
+            &part_path,
+            &sidecar_path,
+            0,
+            on_bytes,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(total, content.len() as u64);
+        assert!(std::fs::read(&part_path).unwrap() == *content);
+        assert_eq!(received.load(Ordering::SeqCst), content.len() as u64);
+        assert!(!sidecar_path.exists());
+    }
 }
