@@ -199,12 +199,17 @@ impl HeaderReader {
         }
     }
 
-    fn read(&mut self, length: u64) -> Result<Vec<u8>> {
-        let end = self
+    /// 現在位置から `length` バイト進めた位置。ファイル末尾を超えるならエラー。
+    fn end_of(&self, length: u64) -> Result<u64> {
+        Ok(self
             .position
             .checked_add(length)
             .filter(|&e| e <= self.file_size)
-            .ok_or(OOB_ERROR)?;
+            .ok_or(OOB_ERROR)?)
+    }
+
+    fn read(&mut self, length: u64) -> Result<Vec<u8>> {
+        let end = self.end_of(length)?;
         let in_window = self.position >= self.window_start
             && end <= self.window_start + self.window.len() as u64;
         if !in_window {
@@ -227,61 +232,58 @@ impl HeaderReader {
     }
 
     fn skip(&mut self, length: u64) -> Result<()> {
-        let end = self
-            .position
-            .checked_add(length)
-            .filter(|&e| e <= self.file_size)
-            .ok_or(OOB_ERROR)?;
-        self.position = end;
+        self.position = self.end_of(length)?;
         Ok(())
     }
 
+    /// リトルエンディアンの固定長値を読む(`from_le_bytes` の引数にそのまま渡せる)。
+    fn le_bytes<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self
+            .read(N as u64)?
+            .try_into()
+            .expect("read は要求した長さのバイト列を返す"))
+    }
+
     fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.read(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.le_bytes()?))
     }
 
     /// The raw 64-bit value, used for byte counts/lengths/dims/offsets — contexts that don't
     /// go into a GgufScalar and so don't need the 2^53 safe-integer string fallback.
     fn u64_raw(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.read(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.le_bytes()?))
     }
 
     /// Strings are never strictly UTF-8-validated (Node's `Buffer.toString('utf-8')` doesn't
     /// throw on invalid sequences either — it substitutes the replacement character).
     fn string(&mut self) -> Result<String> {
         let length = self.u64_raw()?;
+        self.string_of_length(length)
+    }
+
+    /// 長さ接頭辞を読み終えた後の文字列本体。
+    fn string_of_length(&mut self, length: u64) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.read(length)?).into_owned())
     }
 }
 
 fn read_scalar(reader: &mut HeaderReader, value_type: u32) -> Result<GgufScalar> {
-    match value_type {
-        VT_UINT8 => Ok(GgufScalar::Number(reader.read(1)?[0] as f64)),
-        VT_INT8 => Ok(GgufScalar::Number(reader.read(1)?[0] as i8 as f64)),
-        VT_UINT16 => Ok(GgufScalar::Number(
-            u16::from_le_bytes(reader.read(2)?.try_into().unwrap()) as f64,
-        )),
-        VT_INT16 => Ok(GgufScalar::Number(
-            i16::from_le_bytes(reader.read(2)?.try_into().unwrap()) as f64,
-        )),
-        VT_UINT32 => Ok(GgufScalar::Number(reader.u32()? as f64)),
-        VT_INT32 => Ok(GgufScalar::Number(
-            i32::from_le_bytes(reader.read(4)?.try_into().unwrap()) as f64,
-        )),
-        VT_FLOAT32 => Ok(GgufScalar::Number(
-            f32::from_le_bytes(reader.read(4)?.try_into().unwrap()) as f64,
-        )),
-        VT_BOOL => Ok(GgufScalar::Bool(reader.read(1)?[0] != 0)),
-        VT_STRING => Ok(GgufScalar::String(reader.string()?)),
-        VT_UINT64 => Ok(u64_to_scalar(reader.u64_raw()?)),
-        VT_INT64 => Ok(i64_to_scalar(i64::from_le_bytes(
-            reader.read(8)?.try_into().unwrap(),
-        ))),
-        VT_FLOAT64 => Ok(GgufScalar::Number(f64::from_le_bytes(
-            reader.read(8)?.try_into().unwrap(),
-        ))),
-        other => Err(format!("未対応のGGUF値タイプです: {other}")),
-    }
+    let scalar = match value_type {
+        VT_UINT8 => GgufScalar::Number(u8::from_le_bytes(reader.le_bytes()?) as f64),
+        VT_INT8 => GgufScalar::Number(i8::from_le_bytes(reader.le_bytes()?) as f64),
+        VT_UINT16 => GgufScalar::Number(u16::from_le_bytes(reader.le_bytes()?) as f64),
+        VT_INT16 => GgufScalar::Number(i16::from_le_bytes(reader.le_bytes()?) as f64),
+        VT_UINT32 => GgufScalar::Number(reader.u32()? as f64),
+        VT_INT32 => GgufScalar::Number(i32::from_le_bytes(reader.le_bytes()?) as f64),
+        VT_FLOAT32 => GgufScalar::Number(f32::from_le_bytes(reader.le_bytes()?) as f64),
+        VT_BOOL => GgufScalar::Bool(u8::from_le_bytes(reader.le_bytes()?) != 0),
+        VT_STRING => GgufScalar::String(reader.string()?),
+        VT_UINT64 => u64_to_scalar(reader.u64_raw()?),
+        VT_INT64 => i64_to_scalar(i64::from_le_bytes(reader.le_bytes()?)),
+        VT_FLOAT64 => GgufScalar::Number(f64::from_le_bytes(reader.le_bytes()?)),
+        other => return Err(format!("未対応のGGUF値タイプです: {other}")),
+    };
+    Ok(scalar)
 }
 
 fn read_metadata_entry(reader: &mut HeaderReader) -> Result<GgufMetadataEntry> {
@@ -316,9 +318,7 @@ fn read_metadata_entry(reader: &mut HeaderReader) -> Result<GgufMetadataEntry> {
         for i in 0..length {
             let size = reader.u64_raw()?;
             if i < ARRAY_PREVIEW_LENGTH {
-                preview.push(GgufScalar::String(
-                    String::from_utf8_lossy(&reader.read(size)?).into_owned(),
-                ));
+                preview.push(GgufScalar::String(reader.string_of_length(size)?));
             } else {
                 reader.skip(size)?;
             }
@@ -359,11 +359,8 @@ fn read_tensor_info(reader: &mut HeaderReader) -> Result<GgufTensorInfo> {
     })
 }
 
-fn read_gguf_header_sync(file_path: &std::path::Path) -> Result<GgufHeaderResponse> {
-    let file = File::open(file_path).map_err_string()?;
-    let file_size = file.metadata().map_err_string()?.len();
-    let mut reader = HeaderReader::new(file, file_size);
-
+/// マジックとバージョンを検証し、バージョンを返す。
+fn read_preamble(reader: &mut HeaderReader) -> Result<u32> {
     let magic = reader.read(4)?;
     if magic != GGUF_MAGIC {
         return Err(
@@ -381,6 +378,37 @@ fn read_gguf_header_sync(file_path: &std::path::Path) -> Result<GgufHeaderRespon
             "未対応のGGUFバージョンです: {version}（対応: 2, 3）"
         ));
     }
+    Ok(version)
+}
+
+/// 最初に現れる `key` のメタデータのスカラー値(配列や未登録なら `None`)。
+fn find_scalar<'a>(metadata: &'a [GgufMetadataEntry], key: &str) -> Option<&'a GgufScalar> {
+    metadata
+        .iter()
+        .find(|entry| entry.key == key)
+        .and_then(|entry| entry.value.as_ref())
+}
+
+fn alignment_of(metadata: &[GgufMetadataEntry]) -> i64 {
+    match find_scalar(metadata, "general.alignment") {
+        Some(GgufScalar::Number(n)) if *n > 0.0 => *n as i64,
+        _ => DEFAULT_ALIGNMENT,
+    }
+}
+
+fn file_type_name_of(metadata: &[GgufMetadataEntry]) -> Option<String> {
+    match find_scalar(metadata, "general.file_type") {
+        Some(GgufScalar::Number(n)) => file_type_name(*n as i64).map(str::to_string),
+        _ => None,
+    }
+}
+
+fn read_gguf_header_sync(file_path: &std::path::Path) -> Result<GgufHeaderResponse> {
+    let file = File::open(file_path).map_err_string()?;
+    let file_size = file.metadata().map_err_string()?.len();
+    let mut reader = HeaderReader::new(file, file_size);
+
+    let version = read_preamble(&mut reader)?;
 
     let tensor_count = reader.u64_raw()?;
     let metadata_count = reader.u64_raw()?;
@@ -399,26 +427,8 @@ fn read_gguf_header_sync(file_path: &std::path::Path) -> Result<GgufHeaderRespon
     }
 
     let header_size = reader.position;
-
-    let alignment = metadata
-        .iter()
-        .find(|entry| entry.key == "general.alignment")
-        .and_then(|entry| match entry.value {
-            Some(GgufScalar::Number(n)) if n > 0.0 => Some(n as i64),
-            _ => None,
-        })
-        .unwrap_or(DEFAULT_ALIGNMENT);
+    let alignment = alignment_of(&metadata);
     let data_offset = (header_size as f64 / alignment as f64).ceil() as i64 * alignment;
-
-    let file_type_name_str = metadata
-        .iter()
-        .find(|entry| entry.key == "general.file_type")
-        .and_then(|entry| match entry.value {
-            Some(GgufScalar::Number(n)) => Some(n as i64),
-            _ => None,
-        })
-        .and_then(file_type_name)
-        .map(str::to_string);
 
     Ok(GgufHeaderResponse {
         file_size: file_size as i64,
@@ -428,7 +438,7 @@ fn read_gguf_header_sync(file_path: &std::path::Path) -> Result<GgufHeaderRespon
         header_size: header_size as i64,
         alignment,
         data_offset,
-        file_type_name: file_type_name_str,
+        file_type_name: file_type_name_of(&metadata),
         metadata,
         tensors,
     })
@@ -775,6 +785,109 @@ mod tests {
         let (_dir, path) = temp_gguf_path();
         // Claims one metadata entry but the file ends before it's actually written.
         GgufBuilder::new().u32(3).u64(0).u64(1).write_to(&path);
+        let err = read_gguf_header_sync(&path).unwrap_err();
+        assert!(err.contains("途中でファイルが終了しました"));
+    }
+
+    #[test]
+    fn reads_every_fixed_width_scalar_type_with_its_own_byte_width_and_sign() {
+        let (_dir, path) = temp_gguf_path();
+        let entry =
+            |b: GgufBuilder, key: &str, ty: u32, bytes: &[u8]| b.string(key).u32(ty).raw(bytes);
+        let b = GgufBuilder::new().u32(3).u64(0).u64(12);
+        let b = entry(b, "t.uint8", VT_UINT8, &[200]);
+        let b = entry(b, "t.int8", VT_INT8, &[0xFE]);
+        let b = entry(b, "t.uint16", VT_UINT16, &60000u16.to_le_bytes());
+        let b = entry(b, "t.int16", VT_INT16, &(-1234i16).to_le_bytes());
+        let b = entry(b, "t.int32", VT_INT32, &(-100000i32).to_le_bytes());
+        let b = entry(b, "t.bool_true", VT_BOOL, &[1]);
+        let b = entry(b, "t.bool_false", VT_BOOL, &[0]);
+        let b = entry(b, "t.float64", VT_FLOAT64, &1.5f64.to_le_bytes());
+        let b = entry(b, "t.uint64_small", VT_UINT64, &42u64.to_le_bytes());
+        let b = entry(b, "t.uint64_big", VT_UINT64, &u64::MAX.to_le_bytes());
+        let b = entry(b, "t.int64_min", VT_INT64, &i64::MIN.to_le_bytes());
+        let b = entry(b, "t.uint32", VT_UINT32, &4_000_000_000u32.to_le_bytes());
+        b.write_to(&path);
+
+        let result = read_gguf_header_sync(&path).unwrap();
+        let values: Vec<(&str, GgufScalar)> = result
+            .metadata
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.clone().unwrap()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("t.uint8", GgufScalar::Number(200.0)),
+                ("t.int8", GgufScalar::Number(-2.0)),
+                ("t.uint16", GgufScalar::Number(60000.0)),
+                ("t.int16", GgufScalar::Number(-1234.0)),
+                ("t.int32", GgufScalar::Number(-100000.0)),
+                ("t.bool_true", GgufScalar::Bool(true)),
+                ("t.bool_false", GgufScalar::Bool(false)),
+                ("t.float64", GgufScalar::Number(1.5)),
+                ("t.uint64_small", GgufScalar::Number(42.0)),
+                ("t.uint64_big", GgufScalar::String(u64::MAX.to_string())),
+                ("t.int64_min", GgufScalar::String(i64::MIN.to_string())),
+                ("t.uint32", GgufScalar::Number(4_000_000_000.0)),
+            ]
+        );
+        let type_names: Vec<&str> = result
+            .metadata
+            .iter()
+            .map(|e| e.type_name.as_str())
+            .collect();
+        assert_eq!(type_names[0], "uint8");
+        assert_eq!(type_names[7], "float64");
+    }
+
+    #[test]
+    fn rejects_an_unknown_scalar_value_type() {
+        let (_dir, path) = temp_gguf_path();
+        GgufBuilder::new()
+            .u32(3)
+            .u64(0)
+            .u64(1)
+            .string("t.weird")
+            .u32(99)
+            .write_to(&path);
+        let err = read_gguf_header_sync(&path).unwrap_err();
+        assert_eq!(err, "未対応のGGUF値タイプです: 99");
+    }
+
+    #[test]
+    fn rejects_an_unsupported_array_element_type() {
+        let (_dir, path) = temp_gguf_path();
+        // 配列の要素に配列(入れ子)は未対応。
+        GgufBuilder::new()
+            .u32(3)
+            .u64(0)
+            .u64(1)
+            .string("t.nested")
+            .u32(VT_ARRAY)
+            .u32(VT_ARRAY)
+            .u64(1)
+            .write_to(&path);
+        let err = read_gguf_header_sync(&path).unwrap_err();
+        assert_eq!(err, "未対応の配列要素タイプです: 9");
+    }
+
+    #[test]
+    fn a_read_ending_exactly_at_end_of_file_succeeds_and_one_past_it_fails() {
+        let (_dir, path) = temp_gguf_path();
+        // ヘッダ(metadata 0件・tensor 0件)ちょうどでファイルが終わる。
+        GgufBuilder::new().u32(3).u64(0).u64(0).write_to(&path);
+        let ok = read_gguf_header_sync(&path).unwrap();
+        assert_eq!(ok.header_size, ok.file_size);
+
+        // 文字列の長さ接頭辞が実ファイルより 1 バイト長い。
+        GgufBuilder::new()
+            .u32(3)
+            .u64(0)
+            .u64(1)
+            .u64(4)
+            .raw(b"abc")
+            .write_to(&path);
         let err = read_gguf_header_sync(&path).unwrap_err();
         assert!(err.contains("途中でファイルが終了しました"));
     }
