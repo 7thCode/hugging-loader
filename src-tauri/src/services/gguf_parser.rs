@@ -778,4 +778,107 @@ mod tests {
         let err = read_gguf_header_sync(&path).unwrap_err();
         assert!(err.contains("途中でファイルが終了しました"));
     }
+
+    #[test]
+    fn reads_every_fixed_width_scalar_type_with_its_own_byte_width_and_sign() {
+        let (_dir, path) = temp_gguf_path();
+        let entry =
+            |b: GgufBuilder, key: &str, ty: u32, bytes: &[u8]| b.string(key).u32(ty).raw(bytes);
+        let b = GgufBuilder::new().u32(3).u64(0).u64(12);
+        let b = entry(b, "t.uint8", VT_UINT8, &[200]);
+        let b = entry(b, "t.int8", VT_INT8, &[0xFE]);
+        let b = entry(b, "t.uint16", VT_UINT16, &60000u16.to_le_bytes());
+        let b = entry(b, "t.int16", VT_INT16, &(-1234i16).to_le_bytes());
+        let b = entry(b, "t.int32", VT_INT32, &(-100000i32).to_le_bytes());
+        let b = entry(b, "t.bool_true", VT_BOOL, &[1]);
+        let b = entry(b, "t.bool_false", VT_BOOL, &[0]);
+        let b = entry(b, "t.float64", VT_FLOAT64, &1.5f64.to_le_bytes());
+        let b = entry(b, "t.uint64_small", VT_UINT64, &42u64.to_le_bytes());
+        let b = entry(b, "t.uint64_big", VT_UINT64, &u64::MAX.to_le_bytes());
+        let b = entry(b, "t.int64_min", VT_INT64, &i64::MIN.to_le_bytes());
+        let b = entry(b, "t.uint32", VT_UINT32, &4_000_000_000u32.to_le_bytes());
+        b.write_to(&path);
+
+        let result = read_gguf_header_sync(&path).unwrap();
+        let values: Vec<(&str, GgufScalar)> = result
+            .metadata
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.clone().unwrap()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("t.uint8", GgufScalar::Number(200.0)),
+                ("t.int8", GgufScalar::Number(-2.0)),
+                ("t.uint16", GgufScalar::Number(60000.0)),
+                ("t.int16", GgufScalar::Number(-1234.0)),
+                ("t.int32", GgufScalar::Number(-100000.0)),
+                ("t.bool_true", GgufScalar::Bool(true)),
+                ("t.bool_false", GgufScalar::Bool(false)),
+                ("t.float64", GgufScalar::Number(1.5)),
+                ("t.uint64_small", GgufScalar::Number(42.0)),
+                ("t.uint64_big", GgufScalar::String(u64::MAX.to_string())),
+                ("t.int64_min", GgufScalar::String(i64::MIN.to_string())),
+                ("t.uint32", GgufScalar::Number(4_000_000_000.0)),
+            ]
+        );
+        let type_names: Vec<&str> = result
+            .metadata
+            .iter()
+            .map(|e| e.type_name.as_str())
+            .collect();
+        assert_eq!(type_names[0], "uint8");
+        assert_eq!(type_names[7], "float64");
+    }
+
+    #[test]
+    fn rejects_an_unknown_scalar_value_type() {
+        let (_dir, path) = temp_gguf_path();
+        GgufBuilder::new()
+            .u32(3)
+            .u64(0)
+            .u64(1)
+            .string("t.weird")
+            .u32(99)
+            .write_to(&path);
+        let err = read_gguf_header_sync(&path).unwrap_err();
+        assert_eq!(err, "未対応のGGUF値タイプです: 99");
+    }
+
+    #[test]
+    fn rejects_an_unsupported_array_element_type() {
+        let (_dir, path) = temp_gguf_path();
+        // 配列の要素に配列(入れ子)は未対応。
+        GgufBuilder::new()
+            .u32(3)
+            .u64(0)
+            .u64(1)
+            .string("t.nested")
+            .u32(VT_ARRAY)
+            .u32(VT_ARRAY)
+            .u64(1)
+            .write_to(&path);
+        let err = read_gguf_header_sync(&path).unwrap_err();
+        assert_eq!(err, "未対応の配列要素タイプです: 9");
+    }
+
+    #[test]
+    fn a_read_ending_exactly_at_end_of_file_succeeds_and_one_past_it_fails() {
+        let (_dir, path) = temp_gguf_path();
+        // ヘッダ(metadata 0件・tensor 0件)ちょうどでファイルが終わる。
+        GgufBuilder::new().u32(3).u64(0).u64(0).write_to(&path);
+        let ok = read_gguf_header_sync(&path).unwrap();
+        assert_eq!(ok.header_size, ok.file_size);
+
+        // 文字列の長さ接頭辞が実ファイルより 1 バイト長い。
+        GgufBuilder::new()
+            .u32(3)
+            .u64(0)
+            .u64(1)
+            .u64(4)
+            .raw(b"abc")
+            .write_to(&path);
+        let err = read_gguf_header_sync(&path).unwrap_err();
+        assert!(err.contains("途中でファイルが終了しました"));
+    }
 }
