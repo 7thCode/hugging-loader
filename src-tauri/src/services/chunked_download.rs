@@ -38,39 +38,33 @@ struct Sidecar {
     chunks: Vec<Chunk>,
 }
 
-struct RangeProbe {
-    supported: bool,
-    total_bytes: Option<u64>,
+/// Range リクエストに対応していれば総バイト数を返す。非対応・通信エラー・Content-Range 不正は
+/// すべて `None`(呼び出し側は単一ストリームにフォールバックする)。
+async fn probe_range_support(client: &reqwest::Client, url: &str) -> Option<u64> {
+    let res = client
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await
+        .ok()?;
+    if res.status().as_u16() != 206 {
+        return None;
+    }
+    let content_range = res
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    parse_content_range_total(content_range)
 }
 
-async fn probe_range_support(client: &reqwest::Client, url: &str) -> RangeProbe {
-    let outcome: std::result::Result<RangeProbe, reqwest::Error> = async {
-        let res = client
-            .get(url)
-            .header(reqwest::header::RANGE, "bytes=0-0")
-            .send()
-            .await?;
-        if res.status().as_u16() != 206 {
-            return Ok(RangeProbe {
-                supported: false,
-                total_bytes: None,
-            });
-        }
-        let content_range = res
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok());
-        let total_bytes = content_range.and_then(parse_content_range_total);
-        Ok(RangeProbe {
-            supported: total_bytes.is_some(),
-            total_bytes,
-        })
-    }
-    .await;
-    outcome.unwrap_or(RangeProbe {
-        supported: false,
-        total_bytes: None,
-    })
+/// "Download failed: 404 Not Found" 形式のエラー文字列を作る。
+fn http_status_error(prefix: &str, status: reqwest::StatusCode) -> String {
+    format!(
+        "{prefix}: {} {}",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("")
+    )
 }
 
 fn parse_content_range_total(header: &str) -> Option<u64> {
@@ -147,21 +141,29 @@ fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::i
     Ok(())
 }
 
-/// Throttles sidecar persistence to at most once per 500ms (plus any `force`d write), sharing
-/// one `Sidecar` snapshot across every concurrent chunk worker.
-struct SidecarPersister {
+/// 全チャンクワーカーが共有する `Sidecar` のスナップショット。進捗の加算と、
+/// 500ms に1回までの永続化(`force` 指定時は即時)をここで一手に引き受ける。
+struct SidecarTracker {
     sidecar_path: std::path::PathBuf,
-    shared: Arc<Mutex<Sidecar>>,
+    state: Mutex<Sidecar>,
     last_persist_at: Mutex<Instant>,
 }
 
-impl SidecarPersister {
-    fn new(sidecar_path: std::path::PathBuf, shared: Arc<Mutex<Sidecar>>) -> Self {
+impl SidecarTracker {
+    fn new(sidecar_path: std::path::PathBuf, sidecar: Sidecar) -> Self {
         Self {
             sidecar_path,
-            shared,
+            state: Mutex::new(sidecar),
             last_persist_at: Mutex::new(Instant::now() - Duration::from_secs(1)),
         }
+    }
+
+    fn chunk(&self, chunk_index: usize) -> Chunk {
+        self.state.lock().unwrap().chunks[chunk_index].clone()
+    }
+
+    fn add_downloaded(&self, chunk_index: usize, bytes: u64) {
+        self.state.lock().unwrap().chunks[chunk_index].downloaded += bytes;
     }
 
     async fn persist(&self, force: bool) {
@@ -175,7 +177,7 @@ impl SidecarPersister {
             }
         };
         if should_write {
-            let snapshot = self.shared.lock().unwrap().clone();
+            let snapshot = self.state.lock().unwrap().clone();
             save_sidecar(&self.sidecar_path, &snapshot).await;
         }
     }
@@ -191,102 +193,78 @@ impl SidecarPersister {
 // resumability is unaffected.
 const WRITE_BUFFER_SIZE: usize = 256 * 1024;
 
-/// Downloads a single HTTP Range chunk into `file` at the chunk's byte offset, resuming from
-/// `chunk.downloaded` if partially fetched already.
-async fn download_chunk(
-    client: &reqwest::Client,
-    url: &str,
-    file: &Arc<std::fs::File>,
-    shared: &Arc<Mutex<Sidecar>>,
-    chunk_index: usize,
-    on_bytes: &ByteCallback,
-    persister: &SidecarPersister,
-) -> Result<()> {
-    let (start, end, downloaded) = {
-        let sidecar = shared.lock().unwrap();
-        let chunk = &sidecar.chunks[chunk_index];
-        (chunk.start, chunk.end, chunk.downloaded)
-    };
-    if downloaded > end - start {
-        return Ok(());
-    }
-
-    let range_start = start + downloaded;
-    let res = client
-        .get(url)
-        .header(reqwest::header::RANGE, format!("bytes={range_start}-{end}"))
-        .send()
-        .await
-        .map_err_string()?;
-    if res.status().as_u16() != 206 {
-        return Err(format!(
-            "Chunk download failed: {} {}",
-            res.status().as_u16(),
-            res.status().canonical_reason().unwrap_or("")
-        ));
-    }
-
-    let mut position = range_start;
-    let mut buffer: Vec<u8> = Vec::with_capacity(WRITE_BUFFER_SIZE);
-    let mut stream = res.bytes_stream();
-    while let Some(piece) = stream.next().await {
-        let bytes = piece.map_err_string()?;
-        buffer.extend_from_slice(&bytes);
-        if buffer.len() >= WRITE_BUFFER_SIZE {
-            flush_chunk_buffer(
-                file,
-                &mut buffer,
-                &mut position,
-                shared,
-                chunk_index,
-                on_bytes,
-                persister,
-            )
-            .await?;
-        }
-    }
-    if !buffer.is_empty() {
-        flush_chunk_buffer(
-            file,
-            &mut buffer,
-            &mut position,
-            shared,
-            chunk_index,
-            on_bytes,
-            persister,
-        )
-        .await?;
-    }
-    Ok(())
+/// 1回のチャンク分割ダウンロードで全ワーカーが共有する状態。
+struct ChunkDownload {
+    client: reqwest::Client,
+    url: String,
+    file: Arc<std::fs::File>,
+    sidecar: SidecarTracker,
+    on_bytes: ByteCallback,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flush_chunk_buffer(
-    file: &Arc<std::fs::File>,
-    buffer: &mut Vec<u8>,
-    position: &mut u64,
-    shared: &Arc<Mutex<Sidecar>>,
-    chunk_index: usize,
-    on_bytes: &ByteCallback,
-    persister: &SidecarPersister,
-) -> Result<()> {
-    let file_clone = Arc::clone(file);
-    let buf = std::mem::take(buffer);
-    let n = buf.len() as u64;
-    let write_pos = *position;
-    tokio::task::spawn_blocking(move || write_all_at(&file_clone, &buf, write_pos))
-        .await
-        .map_err_string()?
-        .map_err_string()?;
-    *position += n;
+impl ChunkDownload {
+    /// Downloads a single HTTP Range chunk into the file at the chunk's byte offset, resuming
+    /// from `chunk.downloaded` if partially fetched already.
+    async fn download_chunk(&self, chunk_index: usize) -> Result<()> {
+        let chunk = self.sidecar.chunk(chunk_index);
+        if is_chunk_complete(&chunk) {
+            return Ok(());
+        }
 
-    {
-        let mut sidecar = shared.lock().unwrap();
-        sidecar.chunks[chunk_index].downloaded += n;
+        let range_start = chunk.start + chunk.downloaded;
+        let res = self
+            .client
+            .get(&self.url)
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={range_start}-{}", chunk.end),
+            )
+            .send()
+            .await
+            .map_err_string()?;
+        if res.status().as_u16() != 206 {
+            return Err(http_status_error("Chunk download failed", res.status()));
+        }
+
+        let mut position = range_start;
+        let mut buffer: Vec<u8> = Vec::with_capacity(WRITE_BUFFER_SIZE);
+        let mut stream = res.bytes_stream();
+        while let Some(piece) = stream.next().await {
+            let bytes = piece.map_err_string()?;
+            buffer.extend_from_slice(&bytes);
+            if buffer.len() >= WRITE_BUFFER_SIZE {
+                self.flush_buffer(chunk_index, &mut buffer, &mut position)
+                    .await?;
+            }
+        }
+        if !buffer.is_empty() {
+            self.flush_buffer(chunk_index, &mut buffer, &mut position)
+                .await?;
+        }
+        Ok(())
     }
-    on_bytes(n);
-    persister.persist(false).await;
-    Ok(())
+
+    async fn flush_buffer(
+        &self,
+        chunk_index: usize,
+        buffer: &mut Vec<u8>,
+        position: &mut u64,
+    ) -> Result<()> {
+        let file = Arc::clone(&self.file);
+        let buf = std::mem::take(buffer);
+        let n = buf.len() as u64;
+        let write_pos = *position;
+        tokio::task::spawn_blocking(move || write_all_at(&file, &buf, write_pos))
+            .await
+            .map_err_string()?
+            .map_err_string()?;
+        *position += n;
+
+        self.sidecar.add_downloaded(chunk_index, n);
+        (self.on_bytes)(n);
+        self.sidecar.persist(false).await;
+        Ok(())
+    }
 }
 
 /// Parallel, resumable download via HTTP Range requests. Splits the file into chunks
@@ -307,18 +285,21 @@ async fn run_chunked_download(
     total_bytes: u64,
     on_bytes: ByteCallback,
 ) -> Result<()> {
-    let mut sidecar = load_sidecar(sidecar_path).await;
-    let needs_fresh = !matches!(&sidecar, Some(s) if s.url == url && s.total_bytes == total_bytes);
-    if needs_fresh {
-        sidecar = Some(Sidecar {
-            url: url.to_string(),
-            total_bytes,
-            chunks: plan_chunks(total_bytes),
-        });
-        // Fresh start: don't let stale bytes from a different download linger.
-        let _ = tokio::fs::remove_file(part_path).await;
-    }
-    let sidecar = sidecar.unwrap();
+    let resumed = load_sidecar(sidecar_path)
+        .await
+        .filter(|s| s.url == url && s.total_bytes == total_bytes);
+    let sidecar = match resumed {
+        Some(sidecar) => sidecar,
+        None => {
+            // Fresh start: don't let stale bytes from a different download linger.
+            let _ = tokio::fs::remove_file(part_path).await;
+            Sidecar {
+                url: url.to_string(),
+                total_bytes,
+                chunks: plan_chunks(total_bytes),
+            }
+        }
+    };
 
     {
         // Matches `fs.open(partPath, 'a+')`: create if missing, but never truncate existing
@@ -341,30 +322,29 @@ async fn run_chunked_download(
         on_bytes(already_downloaded);
     }
 
-    let pending_indices: Arc<Vec<usize>> = Arc::new(
-        sidecar
-            .chunks
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !is_chunk_complete(c))
-            .map(|(i, _)| i)
-            .collect(),
-    );
-    let shared = Arc::new(Mutex::new(sidecar));
-    let persister = Arc::new(SidecarPersister::new(
-        sidecar_path.to_path_buf(),
-        Arc::clone(&shared),
-    ));
-
-    // Positional writes at disjoint offsets don't race, so every worker shares one open handle.
-    let file = Arc::new(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(part_path)
-            .map_err_string()?,
-    );
-    let cursor = Arc::new(AtomicUsize::new(0));
+    let pending_indices: Vec<usize> = sidecar
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !is_chunk_complete(c))
+        .map(|(i, _)| i)
+        .collect();
     let worker_count = DOWNLOAD_CHUNK_COUNT.min(pending_indices.len());
+
+    let download = ChunkDownload {
+        client: client.clone(),
+        url: url.to_string(),
+        // Positional writes at disjoint offsets don't race, so every worker shares one open handle.
+        file: Arc::new(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(part_path)
+                .map_err_string()?,
+        ),
+        sidecar: SidecarTracker::new(sidecar_path.to_path_buf(), sidecar),
+        on_bytes,
+    };
+    let cursor = AtomicUsize::new(0);
 
     // Deliberately NOT `tokio::spawn`: a spawned task is detached from this function's own
     // future and keeps running in the background even if this future is dropped — which is
@@ -373,32 +353,13 @@ async fn run_chunked_download(
     // (and therefore its in-flight HTTP requests) actually stops the download; each worker
     // still runs fully concurrently for I/O, since async tasks don't need separate OS threads
     // to overlap network waits.
-    let workers = (0..worker_count).map(|_| {
-        let client = client.clone();
-        let url = url.to_string();
-        let file = Arc::clone(&file);
-        let shared = Arc::clone(&shared);
-        let persister = Arc::clone(&persister);
-        let cursor = Arc::clone(&cursor);
-        let pending_indices = Arc::clone(&pending_indices);
-        let on_bytes = Arc::clone(&on_bytes);
-        async move {
-            loop {
-                let i = cursor.fetch_add(1, Ordering::SeqCst);
-                if i >= pending_indices.len() {
-                    return Ok(());
-                }
-                download_chunk(
-                    &client,
-                    &url,
-                    &file,
-                    &shared,
-                    pending_indices[i],
-                    &on_bytes,
-                    &persister,
-                )
-                .await?;
-            }
+    let workers = (0..worker_count).map(|_| async {
+        loop {
+            let i = cursor.fetch_add(1, Ordering::SeqCst);
+            let Some(&chunk_index) = pending_indices.get(i) else {
+                return Ok(());
+            };
+            download.download_chunk(chunk_index).await?;
         }
     });
 
@@ -413,7 +374,7 @@ async fn run_chunked_download(
     }
 
     if let Some(err) = first_err {
-        persister.persist(true).await;
+        download.sidecar.persist(true).await;
         return Err(err);
     }
 
@@ -432,11 +393,7 @@ async fn run_single_stream_download(
     let outcome: Result<u64> = async {
         let res = client.get(url).send().await.map_err_string()?;
         if !res.status().is_success() {
-            return Err(format!(
-                "Download failed: {} {}",
-                res.status().as_u16(),
-                res.status().canonical_reason().unwrap_or("")
-            ));
+            return Err(http_status_error("Download failed", res.status()));
         }
         let total_bytes = res.content_length().unwrap_or(total_bytes_hint);
         on_total_bytes_known(total_bytes);
@@ -474,8 +431,7 @@ pub async fn download_file_resumable(
     on_bytes: ByteCallback,
     mut on_total_bytes_known: impl FnMut(u64) + Send,
 ) -> Result<u64> {
-    let probe = probe_range_support(client, url).await;
-    let Some(total_bytes) = probe.total_bytes.filter(|_| probe.supported) else {
+    let Some(total_bytes) = probe_range_support(client, url).await else {
         return run_single_stream_download(
             client,
             url,
@@ -949,5 +905,70 @@ mod tests {
             on_disk, content,
             "the delayed response must never have been written after cancellation"
         );
+    }
+
+    /// Range ヘッダの範囲をそのまま切り出して返す(複数チャンクの並行取得を再現する)。
+    struct RangeResponder(Arc<Vec<u8>>);
+
+    impl wiremock::Respond for RangeResponder {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let range = request.headers.get("range").unwrap().to_str().unwrap();
+            let (start, end) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            ResponseTemplate::new(206)
+                .insert_header(
+                    "Content-Range",
+                    format!("bytes {start}-{end}/{}", self.0.len()),
+                )
+                .set_body_bytes(self.0[start..=end].to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_download_assembles_every_chunk_at_the_right_offset() {
+        // 20 MiB は MIN_CHUNK_SIZE_BYTES(8 MiB) の 2.5 倍 → 3 チャンクに分割される。
+        let content: Arc<Vec<u8>> =
+            Arc::new((0..20 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect());
+        assert_eq!(plan_chunks(content.len() as u64).len(), 3);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/model.bin"))
+            .respond_with(RangeResponder(Arc::clone(&content)))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("model.bin.part");
+        let sidecar_path = dir.path().join("model.bin.part.json");
+        let url = format!("{}/model.bin", server.uri());
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let on_bytes: ByteCallback = {
+            let received = Arc::clone(&received);
+            Arc::new(move |n| {
+                received.fetch_add(n, Ordering::SeqCst);
+            })
+        };
+
+        let total = download_file_resumable(
+            &reqwest::Client::new(),
+            &url,
+            &part_path,
+            &sidecar_path,
+            0,
+            on_bytes,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(total, content.len() as u64);
+        assert!(std::fs::read(&part_path).unwrap() == *content);
+        assert_eq!(received.load(Ordering::SeqCst), content.len() as u64);
+        assert!(!sidecar_path.exists());
     }
 }
