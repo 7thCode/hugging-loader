@@ -444,6 +444,18 @@ fn read_gguf_header_sync(file_path: &std::path::Path) -> Result<GgufHeaderRespon
     })
 }
 
+/// ファジング用の入口。バイト列を一時ファイルに書き出して同期パーサーに渡す。
+/// `cargo fuzz` が付ける `--cfg fuzzing` のときだけビルドされ、通常ビルドには含まれない。
+/// パーサーのエラー（`Err`）は正常動作なので無視する。パニック・OOM・ハングだけが検出対象。
+#[cfg(fuzzing)]
+pub fn fuzz_read_header(data: &[u8]) {
+    // ファズ実行はプロセス内で単一スレッドなので、プロセスごとに固定のパスを使い回せる
+    let path = std::env::temp_dir().join(format!("gguf-fuzz-{}.gguf", std::process::id()));
+    if std::fs::write(&path, data).is_ok() {
+        let _ = read_gguf_header_sync(&path);
+    }
+}
+
 pub async fn read_gguf_header(file_path: PathBuf) -> Result<GgufHeaderResponse> {
     tokio::task::spawn_blocking(move || read_gguf_header_sync(&file_path))
         .await
