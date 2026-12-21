@@ -39,3 +39,6 @@ tokio-util = "0.7.19"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["rt-multi-thread"] }
 wiremock = "0.6.5"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
