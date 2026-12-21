@@ -7,12 +7,6 @@ mod state;
 
 use state::AppState;
 
-/// ファジングターゲット（`src-tauri/fuzz`）から GGUF ヘッダーパーサーを呼ぶための公開入口。
-#[cfg(fuzzing)]
-pub fn fuzz_gguf_header(data: &[u8]) {
-    services::gguf_parser::fuzz_read_header(data);
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

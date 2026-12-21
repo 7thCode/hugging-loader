@@ -9,7 +9,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-app = { path = ".." }
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.53.1", features = ["fs", "macros", "rt", "sync"] }
+
+[lib]
+name = "app_fuzz"
+path = "src/lib.rs"
 
 # 親の Cargo ワークスペースに含めず、独立したパッケージとしてビルドする
 [workspace]
@@ -20,3 +25,6 @@ path = "fuzz_targets/gguf_header.rs"
 test = false
 doc = false
 bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
