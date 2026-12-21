@@ -17,7 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  PR:
+  fuzz:
+    name: ClusterFuzzLite
     runs-on: ubuntu-latest
     steps:
       - name: Build Fuzzers
