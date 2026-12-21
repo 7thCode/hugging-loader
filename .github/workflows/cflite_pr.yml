@@ -2,13 +2,6 @@ name: ClusterFuzzLite PR fuzzing
 
 on:
   pull_request:
-    paths:
-      - 'src-tauri/src/**'
-      - 'src-tauri/Cargo.toml'
-      - 'src-tauri/Cargo.lock'
-      - 'src-tauri/fuzz/**'
-      - '.clusterfuzzlite/**'
-      - '.github/workflows/cflite_pr.yml'
 
 permissions: read-all
 
@@ -17,7 +10,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  PR:
+  fuzz:
+    name: ClusterFuzzLite
     runs-on: ubuntu-latest
     steps:
       - name: Build Fuzzers
