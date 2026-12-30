@@ -30,11 +30,13 @@ pub fn quant_types() -> Vec<String> {
     types
 }
 
+// 左側は `\b` を使わない(`_` が単語文字扱いになり "model_Q4_K_M" を取りこぼすため)。
 // Longest-token-first alternation so e.g. Q5_K_M isn't matched as Q5_K's prefix stopping early.
 static QUANT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     let mut types = quant_types();
     types.sort_by_key(|t| std::cmp::Reverse(t.len()));
-    Regex::new(&format!(r"(?i)\b({})\b", types.join("|"))).expect("quant regex is well-formed")
+    Regex::new(&format!(r"(?i)(?:^|[^a-z0-9])({})\b", types.join("|")))
+        .expect("quant regex is well-formed")
 });
 
 pub fn parse_quant(filename: &str) -> Option<String> {
@@ -70,6 +72,13 @@ mod tests {
     fn prefers_longest_alternative_over_a_shorter_prefix() {
         // Q5_K_M must not be matched as Q5_K stopping early.
         assert_eq!(parse_quant("model.Q5_K_M.gguf"), Some("Q5_K_M".to_string()));
+    }
+
+    #[test]
+    fn matches_quant_after_an_underscore() {
+        assert_eq!(parse_quant("model_Q4_K_M.gguf"), Some("Q4_K_M".to_string()));
+        assert_eq!(parse_quant("model_IQ4_XS.gguf"), Some("IQ4_XS".to_string()));
+        assert_eq!(parse_quant("model_BF16.gguf"), Some("BF16".to_string()));
     }
 
     #[test]

@@ -1,13 +1,15 @@
 <script lang="ts">
   import { results, loadMore } from '../state/results.svelte'
-  import { filters } from '../state/filters.svelte'
+  import { filters, effectiveQuants } from '../state/filters.svelte'
   import { sortState, sortFiles, toggleSort, type SortKey } from '../state/sort.svelte'
   import { bucketForParamCount, type RepoSummary } from '../../../../shared/ipc-types'
   import ResultRow from './ResultRow.svelte'
 
+  const quantFilter = $derived(effectiveQuants())
+
   const filteredFiles = $derived(
     results.files.filter((f) => {
-      if (filters.quants.size > 0 && (!f.quant || !filters.quants.has(f.quant))) return false
+      if (quantFilter.length > 0 && (!f.quant || !quantFilter.includes(f.quant))) return false
       if (filters.paramBucket && filters.paramBucket !== bucketForParamCount(f.paramCount))
         return false
       return true
@@ -34,7 +36,13 @@
   {#if !results.hasSearched}
     <p class="empty">モデル名で検索するか、フィルタを選択してください。</p>
   {:else if !results.loading && visibleFiles.length === 0}
-    <p class="empty">該当するモデルが見つかりませんでした。</p>
+    {#if results.files.length > 0 || results.nextCursor}
+      <p class="empty">
+        読み込み済みの結果には、条件に合うファイルがありません。{#if results.nextCursor}「もっと見る」で続きを検索できます。{/if}
+      </p>
+    {:else}
+      <p class="empty">該当するモデルが見つかりませんでした。</p>
+    {/if}
   {/if}
 
   {#if visibleFiles.length > 0}

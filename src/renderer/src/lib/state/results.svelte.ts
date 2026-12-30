@@ -1,5 +1,6 @@
 import type { FileEntry, RepoSummary } from '../../../../shared/ipc-types'
 import { filters } from './filters.svelte'
+import { parseSearchQuery } from '../searchQuery'
 
 const FILE_LISTING_CONCURRENCY = 4
 
@@ -29,7 +30,7 @@ export async function runSearch(): Promise<void> {
 
   try {
     const res = await window.api.searchModels({
-      search: filters.search.trim() || undefined,
+      search: parseSearchQuery(filters.search).text || undefined,
       pipelineTag: filters.pipelineTag
     })
     if (seq !== requestSeq) return
@@ -55,7 +56,7 @@ export async function loadMore(): Promise<void> {
 
   try {
     const res = await window.api.searchModels({
-      search: filters.search.trim() || undefined,
+      search: parseSearchQuery(filters.search).text || undefined,
       pipelineTag: filters.pipelineTag,
       cursor
     })
