@@ -6,8 +6,10 @@
   } from '../../../../shared/ipc-types'
   import { filters, toggleQuant } from '../state/filters.svelte'
   import { runSearch } from '../state/results.svelte'
+  import { parseSearchQuery } from '../searchQuery'
 
   let quantMenuOpen = $state(false)
+  const typedQuants = $derived(parseSearchQuery(filters.search).quants)
 
   let searchTimeout: ReturnType<typeof setTimeout> | undefined
 
@@ -32,7 +34,7 @@
 <div class="filter-bar">
   <input
     type="text"
-    placeholder="モデル名で検索 (例: llama)"
+    placeholder="モデル名・量子化で検索 (例: llama 8B Q4_K_M)"
     bind:value={filters.search}
     oninput={onSearchInput}
   />
@@ -70,6 +72,15 @@
       </div>
     {/if}
   </div>
+
+  {#if typedQuants.length > 0}
+    <p class="recognized">
+      検索語から量子化で絞り込み中:
+      {#each typedQuants as quant (quant)}
+        <span class="chip">{quant}</span>
+      {/each}
+    </p>
+  {/if}
 </div>
 
 <style>
@@ -85,6 +96,24 @@
   input[type='text'] {
     flex: 1;
     min-width: 200px;
+  }
+
+  .recognized {
+    flex-basis: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .chip {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0 6px;
+    color: var(--text);
   }
 
   .quant-select {
