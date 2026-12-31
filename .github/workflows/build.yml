@@ -103,3 +103,35 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ inputs.upload_to_release }}
+
+      # tauri-action が公証するのは .app だけで、dmg は署名のみになるため、ここで公証して
+      # ステープルし、アップロード済みの dmg を差し替える(タグ push では公開直後の数分間、
+      # 公証前の dmg が置かれる)。
+      - name: Notarize macOS dmg
+        if: matrix.os == 'macos-latest' && env.APPLE_ID != ''
+        run: |
+          dmg=$(ls src-tauri/target/release/bundle/dmg/*.dmg)
+          xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$dmg"
+          spctl -a -t open --context context:primary-signature -vv "$dmg"
+          # dmg の中の .app も公証済みであることを確認する
+          mount="$RUNNER_TEMP/dmg"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          xcrun stapler validate "$mount"/*.app
+          spctl -a -vv "$mount"/*.app
+          hdiutil detach "$mount"
+
+      - name: Replace dmg in release
+        if: matrix.os == 'macos-latest' && env.APPLE_ID != '' && (startsWith(github.ref, 'refs/tags/v') || inputs.upload_to_release != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.upload_to_release || github.ref_name }}
+        run: gh release upload "$RELEASE_TAG" src-tauri/target/release/bundle/dmg/*.dmg --clobber
+
+      - name: Replace dmg artifact
+        if: matrix.os == 'macos-latest' && env.APPLE_ID != '' && !startsWith(github.ref, 'refs/tags/v') && inputs.upload_to_release == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: hugging-loader-darwin-aarch64-dmg
+          path: src-tauri/target/release/bundle/dmg/*.dmg
+          overwrite: true
