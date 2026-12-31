@@ -36,22 +36,24 @@ Rust 側のチェックは `src-tauri` 内で `cargo check` / `cargo clippy` を
    → GitHub Actions が mac/Windows/Linux をビルドし、`.github/workflows/build.yml` の
    `releaseDraft: false` 設定により **ドラフトを経由せず GitHub Release として即公開**される
 
-5. macOS 版を署名・公証して差し替える（下記）。CI が公開する macOS 版は未署名
+5. macOS ジョブの成功と、リリースの成果物を確認する。`macos-latest` はランナーが割り当てられず
+   約15分で打ち切られることがある。その場合は `gh run rerun <run-id> --failed` で再実行する
 
-### macOS の署名・公証（手元の Mac で実施）
+### macOS の署名・公証（CI）
 
-`Developer ID Application` 証明書と、`notarytool store-credentials` で保存した公証用プロファイルが必要。
+`.github/workflows/build.yml` が、次の GitHub Secrets を使って署名と公証を行う
+（すべて未設定なら未署名でビルドし、一部だけ未設定なら失敗する）。
 
-1. タグと同じソースでビルドする:
-   `CI=true APPLE_SIGNING_IDENTITY="<証明書名>" npm run tauri -- build --bundles app,dmg`
-2. `.app` を `ditto -c -k --keepParent` で zip にし、
-   `xcrun notarytool submit <zip> --keychain-profile <名前> --wait` → `xcrun stapler staple <app>`
-3. dmg を `hdiutil convert -format UDRW` で変換してマウントし、ticket
-   （`.app/Contents/CodeResources`）を中の `.app` にコピーしてから `UDZO` に戻す
-4. dmg を `codesign --sign "<証明書名>" --timestamp` → 公証 → `stapler staple`
-5. `.app` を `COPYFILE_DISABLE=1 tar -czf hugging-loader_X.Y.Z_aarch64.app.tar.gz` で固める
-6. `spctl -a -vv` が `Notarized Developer ID` になることを確認し、
-   `gh release upload vX.Y.Z <dmg> <tar.gz> --clobber` で差し替える
+- `APPLE_CERTIFICATE` — `Developer ID Application` 証明書と秘密鍵を書き出した `.p12` の base64
+- `APPLE_CERTIFICATE_PASSWORD` — `.p12` のパスワード
+- `APPLE_ID` / `APPLE_PASSWORD`（App 用パスワード） / `APPLE_TEAM_ID` — 公証用
+
+`.app` は tauri-action が、dmg はワークフローの `Notarize macOS dmg` が公証してステープルする。
+タグ push では、公開直後の数分間だけ公証前の dmg が置かれ、その後に差し替わる。
+
+証明書（現行は 2028-01-24 まで）を更新したら、`.p12` を書き出し直して Secrets を登録し直す。
+キーチェーンには同名の期限切れ証明書もあるため、
+`openssl pkcs12 -legacy -in <p12> -clcerts -nokeys | openssl x509 -noout -enddate` で期限を確認する。
 
 Windows 版は未署名で、SmartScreen の「詳細情報」→「実行」が必要。
 
